@@ -697,7 +697,7 @@ test('ordinary stream retries reuse a completed handoff while explicit rescue an
 
 test('mobile kickoff opens relay paths while asynchronous media setup has no session yet', () => {
   const c=context(['wakeTransferTransports']),calls=[],timers=[];
-  Object.assign(c,{IS_MOBILEISH:true,meshStopped:false,document:{hidden:false},activePreview:{hiddenAt:0,session:null},natsState:{nc:{}},mqttRelayState:{ready:new Set()},nostrRelayState:{pool:null},wrappers:new Map(),nknState:{client:null,starting:null},meshHasActiveTransfer:()=>false,privacyEnabled:()=>false,meshEpochNow:()=>0,startMqttRelay:async()=>calls.push('mqtt'),startNostrRelay:async()=>calls.push('nostr'),startNkn:async()=>calls.push('nkn'),joinStrategy:async()=>calls.push('rtc'),setTimeout:(fn,ms)=>timers.push([fn,ms]),TRANSFER_ALT_PLANE_WAKE_MS:350});
+  Object.assign(c,{wakeOptionalPeerProviders:()=>{},wakeOptionalRelays:()=>{},IS_MOBILEISH:true,meshStopped:false,document:{hidden:false},activePreview:{hiddenAt:0,session:null},natsState:{nc:{}},mqttRelayState:{ready:new Set()},nostrRelayState:{pool:null},wrappers:new Map(),nknState:{client:null,starting:null},meshHasActiveTransfer:()=>false,privacyEnabled:()=>false,meshEpochNow:()=>0,startMqttRelay:async()=>calls.push('mqtt'),startNostrRelay:async()=>calls.push('nostr'),startNkn:async()=>calls.push('nkn'),joinStrategy:async()=>calls.push('rtc'),setTimeout:(fn,ms)=>timers.push([fn,ms]),TRANSFER_ALT_PLANE_WAKE_MS:350});
   c.wakeTransferTransports();
   assert.deepEqual(calls,['mqtt','nostr','rtc','nkn']);assert.equal(timers.length,0);
   calls.length=0;c.IS_MOBILEISH=false;c.wakeTransferTransports();
@@ -719,7 +719,7 @@ test('unproven mobile startup races brokers instead of a merely advertised overl
 });
 
 test('mobile relay reservations follow PID demand and the byte budget through recovery', () => {
-  const c=context(['streamPendingCap','streamPeerWindow']);
+  const c=context(['streamPendingCap','downloadPeerWindow','streamPeerWindow']);
   Object.assign(c,{IS_MOBILEISH:true,STREAM_MIN_PER_SOURCE:4,STREAM_STARTUP_LANES:8,MP4_RAM_QUEUE_BUDGET_BYTES:24*1024*1024,RELAY_PER_SEEDER_WINDOW:2,PER_SEEDER_WINDOW:6,bulkRoutesFor:()=>[]});
   const s={mode:'stream',total:500,chunkSize:512*1024,holders:new Set(['seed']),safeRequestChunks:8};
   assert.equal(c.streamPeerWindow(s,'seed'),8);
@@ -733,7 +733,7 @@ test('mobile relay reservations follow PID demand and the byte budget through re
   c.IS_MOBILEISH=true;c.bulkRoutesFor=()=>[{}];
   assert.equal(c.streamPeerWindow(s,'seed'),24,'direct delivery keeps its existing pipeline');
   c.bulkRoutesFor=()=>[];
-  s.mode='download';assert.equal(c.streamPeerWindow(s,'seed'),2);
+  s.mode='download';Object.assign(c,{remoteRelayPlanes:()=>['nats','mqtt'],localRelayPlanes:()=>['nats','mqtt'],providerRecentBps:()=>0,CHUNK_SIZE:512*1024});assert.equal(c.streamPeerWindow(s,'seed'),4,'independent relay paths add download capacity');
 });
 
 test('received relay bytes outrank a connected overlay with no payload evidence', () => {
@@ -778,7 +778,7 @@ test('pending speculative uploads cannot occupy the contiguous refill dispatch w
 
 test('normal decoder lookahead can use reserved relay capacity before it becomes a rescue', async () => {
   const c=context(['publishRelayBinaryPacket']),admissions=[];
-  Object.assign(c,{actor:'source',localRelayPlanes:()=>['nats'],remoteRelayPlanes:()=>[],relayBinaryFrameChars:()=>48000,relayBinaryFrames:async()=>['frame'],publishRelayBinaryFrames:async(plane,frames,critical)=>{admissions.push(critical);return true},firstSuccessfulSend:async jobs=>(await Promise.all(jobs)).some(Boolean)});
+  Object.assign(c,{actor:'source',natsState:{nc:null},localRelayPlanes:()=>['nats'],remoteRelayPlanes:()=>[],relayBinaryFrameChars:()=>48000,relayBinaryFrames:async()=>['frame'],publishRelayBinaryFrames:async(plane,frames,critical)=>{admissions.push(critical);return true},firstSuccessfulSend:async jobs=>(await Promise.all(jobs)).some(Boolean)});
   await c.publishRelayBinaryPacket(new Uint8Array(),{decoderHead:true},'viewer');
   await c.publishRelayBinaryPacket(new Uint8Array(),{},'viewer');
   assert.deepEqual(admissions,[true,false]);
@@ -915,4 +915,15 @@ test('a late successful transport completion reopens its capacity after fallback
   pending.shift()(true);await new Promise(r=>setImmediate(r));
   assert.equal(state.blockedUntil,0);assert.equal(state.active,1);
   pending.shift()(true);await new Promise(r=>setImmediate(r));assert.equal(state.active,0);
+});
+
+test('parallel bulk download assigns different chunks to available carriers before reusing a busy winner',()=>{
+  const c=context(['downloadPathOrder']);
+  Object.assign(c,{streamPathDispatches:new Map([['viewer|relay:nats',{active:3,failures:0}],['viewer|relay:mqtt',{active:0,failures:0}]])});
+  const paths=[{path:'relay:nats',bps:2000000,score:200},{path:'relay:mqtt',bps:1000000,score:100}];
+  assert.equal(c.downloadPathOrder('viewer',paths)[0].path,'relay:mqtt');
+  c.streamPathDispatches.get('viewer|relay:nats').active=0;
+  assert.equal(c.downloadPathOrder('viewer',paths)[0].path,'relay:nats');
+  c.streamPathDispatches.get('viewer|relay:nats').blockedUntil=Infinity;
+  assert.equal(c.downloadPathOrder('viewer',paths)[0].path,'relay:mqtt');
 });

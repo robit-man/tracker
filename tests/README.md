@@ -746,3 +746,27 @@ renderer reloads, opt-out and deterministic package integrity. Evidence is saved
 under `artifacts/extension/`. No user profile, private room, CUDA or container is
 used. These tests exercise real availability while the browser is running; they
 are not a 24-hour observation or a durability guarantee against eviction.
+
+### Transport pacing and additional relays
+
+Install the optional loopback relay dependency with `npm ci --prefix scripts`.
+The Node suite includes a saturated queue test with negotiated pending writes.
+For real Chromium transport qualification, use the existing Playwright
+installation or `TRACKER_TEST_DEPS`, and select `BROWSER_EXECUTABLE` as needed.
+
+```sh
+TRACKER_HTML="$PWD/index.html" node tests/transport-performance-browser.mjs
+TRACKER_HTML="$PWD/index.html" node tests/transport-relays-browser.mjs
+```
+
+The first harness negotiates a real data channel, compares legacy and compact
+binary wire bytes, and verifies the received data. The second exercises actual
+HTTPS/SSE/WebSocket file acquisition and cuts one independent relay during an
+8 MiB transfer. Set `TRACKER_STOMP_PORT` and `TRACKER_CENTRIFUGO_PORT` to isolated
+loopback test brokers to add STOMP and Centrifugo. For gateway signaling tests,
+install `@trystero-p2p/ws-relay@0.27.0` in a temporary directory, bundle its
+browser entry as `provider.mjs`, and point `TRACKER_PROVIDER_DEPS` at that
+directory before running `tests/transport-signaling-browser.mjs`. The provider
+aliases use a common real local signaling relay by default; optional
+`TRACKER_WAKU_PORT`, `TRACKER_ZENOH_PORT`, `TRACKER_MATRIX_PORT`, and
+`TRACKER_LIBP2P_PORT` select separately provisioned local test gateways.

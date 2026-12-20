@@ -74,7 +74,7 @@ test('a queued direct media send rechecks privacy when it runs after the toggle'
 });
 test('a strategy import started before enabling privacy cannot later join a direct room',async()=>{
  const {c}=harness(['joinStrategy']);let resolveImport,joined=0;
- Object.assign(c,{MESH_STRATEGIES:{torrent:{pkg:'test'}},meshEpochNow:()=>0,meshStopped:false,importStrategy:()=>new Promise(r=>resolveImport=r)});
+ Object.assign(c,{meshGeneration:0,MESH_STRATEGIES:{torrent:{pkg:'test'}},meshEpochNow:()=>0,meshStopped:false,importStrategy:()=>new Promise(r=>resolveImport=r)});
  const joining=c.joinStrategy('torrent');c.setPrivacyMode(true);resolveImport({joinRoom:()=>{joined++;throw Error('must not run')}});
  assert.equal(await joining,false);assert.equal(joined,0);
 });
