@@ -757,7 +757,10 @@ installation or `TRACKER_TEST_DEPS`, and select `BROWSER_EXECUTABLE` as needed.
 ```sh
 TRACKER_HTML="$PWD/index.html" node tests/transport-performance-browser.mjs
 TRACKER_HTML="$PWD/index.html" node tests/transport-relays-browser.mjs
+TRACKER_NATS_PORT=12345 TRACKER_MQTT_PORT=9001 TRACKER_STALL_PLANE=mqtt node tests/native-bulk-browser.mjs
 ```
+
+The native bulk harness requires isolated NATS and MQTT WebSocket listeners; the NATS listener must permit the Tracker room subjects. It uses the pinned SDKs from the sibling TTY checkout or a directory specified by `TRACKER_SDK_DEPS` (esbuild, @nats-io/nats-core 3.5.0, mqtt 5.17.0). It verifies delivery over both brokers, stalls one path, and checks the complete file root. Use `TRACKER_BULK_BYTES=501776975` for the 958-chunk workload or `TRACKER_STALL_PLANE=nats` to exercise MQTT fallback.
 
 The first harness negotiates a real data channel, compares legacy and compact
 binary wire bytes, and verifies the received data. The second exercises actual

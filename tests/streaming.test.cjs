@@ -507,7 +507,7 @@ test('one hung carrier cannot delay a successful independent send', async () => 
 
 function relayContext(){
   const c=context(['firstSuccessfulSend','relayWriteBacklog','reserveRelayWrite','acquireRelayWrite','mqttPublishTracked','publishRelayBinaryFrames']);
-  Object.assign(c,{relayWriteReservations:new WeakMap(),serveQueues:new Map(),natsState:{nc:null},mqttRelayState:{ready:new Set(),clients:new Map(),topic:'room'},natsSubjects:()=>({relay:'room'}),enc:new TextEncoder(),setTimeout,clearTimeout});
+  Object.assign(c,{endpointCooling:()=>false,relayWriteReservations:new WeakMap(),serveQueues:new Map(),natsState:{nc:null},mqttRelayState:{ready:new Set(),clients:new Map(),topic:'room'},natsSubjects:()=>({relay:'room'}),enc:new TextEncoder(),setTimeout,clearTimeout});
   return c;
 }
 test('common-broker frames deliver to their recipient without recruiting legacy bridge peers', async () => {
@@ -719,7 +719,7 @@ test('unproven mobile startup races brokers instead of a merely advertised overl
 });
 
 test('mobile relay reservations follow PID demand and the byte budget through recovery', () => {
-  const c=context(['streamPendingCap','downloadPeerWindow','streamPeerWindow']);
+  const c=context(['streamPendingCap','downloadPathCapacity','downloadPeerWindow','streamPeerWindow']);
   Object.assign(c,{IS_MOBILEISH:true,STREAM_MIN_PER_SOURCE:4,STREAM_STARTUP_LANES:8,MP4_RAM_QUEUE_BUDGET_BYTES:24*1024*1024,RELAY_PER_SEEDER_WINDOW:2,PER_SEEDER_WINDOW:6,bulkRoutesFor:()=>[]});
   const s={mode:'stream',total:500,chunkSize:512*1024,holders:new Set(['seed']),safeRequestChunks:8};
   assert.equal(c.streamPeerWindow(s,'seed'),8);
@@ -926,4 +926,53 @@ test('parallel bulk download assigns different chunks to available carriers befo
   assert.equal(c.downloadPathOrder('viewer',paths)[0].path,'relay:nats');
   c.streamPathDispatches.get('viewer|relay:nats').blockedUntil=Infinity;
   assert.equal(c.downloadPathOrder('viewer',paths)[0].path,'relay:mqtt');
+});
+
+test('independent download queues dispatch later requests while one chunk is blocked and retire durable receipts',async()=>{
+  const c=context(['downloadQueueKey','downloadPathCapacity','downloadPathReady','queueDownloadChunks','ackDownloadChunks','pumpDownloadQueue']),started=[];
+  let release;const slow=new Promise(resolve=>{release=resolve});
+  Object.assign(c,{serveQueues:new Map(),contents:new Map([['file',{total:40}]]),seedEnabled:()=>true,contentTotal:c=>c.total,
+    streamDataCandidates:()=>[{path:'relay:nats'},{path:'relay:mqtt'}],streamPathDispatches:new Map(),meshStopped:false,setTimeout:()=>1,clearTimeout(){},
+    serveChunksNow:async m=>{started.push(m.indexes[0]);return m.indexes[0]===0?slow:true}});
+  c.queueDownloadChunks({id:'file',sid:'session',indexes:[0,1,2,3],downloadLanes:1},'viewer');
+  await new Promise(r=>setImmediate(r));
+  c.queueDownloadChunks({id:'file',sid:'session',indexes:[4,5,6,7],downloadLanes:1},'viewer');
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(started,[0,1,2,3,4,5,6,7],'later batches progress while a send remains pending');
+  const q=c.serveQueues.get(c.downloadQueueKey('viewer','file','session'));
+  assert.equal(q.active.size,1);assert.equal(q.sent.size,7);
+  c.ackDownloadChunks({id:'file',sid:'session',indexes:[1,2,3,4,5,6,7]},'viewer');
+  c.queueDownloadChunks({id:'file',sid:'session',indexes:[4,5],downloadLanes:1,downloadRetries:[4,5]},'viewer');
+  await new Promise(r=>setImmediate(r));assert.equal(started.length,8,'acknowledged data is no longer queued');
+  release(true);await new Promise(r=>setImmediate(r));c.ackDownloadChunks({id:'file',sid:'session',indexes:[0]},'viewer');
+  assert.equal(c.serveQueues.size,0);
+});
+
+test('addressed MQTT fragments reconstruct a compact authenticated chunk in any order',async()=>{
+  const c=context(['encryptBytes','decryptBytes','binaryRelayEnvelope','consumeBinaryRelayEnvelope','binaryRelayParts','consumeBinaryRelayPart']),received=[];
+  const crypto=require('node:crypto').webcrypto;
+  Object.assign(c,{crypto,Uint8Array,DataView,enc:new TextEncoder(),dec:new TextDecoder(),actor:'source',privacyPublicNknAddr:()=>'',
+    bytesToB64:b=>Buffer.from(b).toString('base64'),relayPlaneName:p=>p.split(':')[0],RELAY_RX_MAX_SESSIONS:96,RELAY_RX_MAX_BYTES:64*1024*1024,
+    aesKey:await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']),handleBinary:async(packet,meta)=>received.push({packet,meta})});
+  const payload=new Uint8Array(512*1024).fill(83),meta={kind:'chunk',id:'content',sid:'session',idx:11,downloadLanes:1};
+  const frame=await c.binaryRelayEnvelope(payload,meta,'viewer'),parts=c.binaryRelayParts(frame);
+  assert(parts.every(p=>p.byteLength<=65518));assert(parts.reduce((n,p)=>n+p.byteLength,0)<payload.length+2048);
+  c.actor='viewer';await c.consumeBinaryRelayPart(parts[0],'mqtt:first');await c.consumeBinaryRelayPart(parts[0],'mqtt:second');
+  for(const part of [...parts.slice(1)].reverse())await c.consumeBinaryRelayPart(part,'mqtt:second');
+  assert.equal(received.length,1);assert.deepEqual(received[0].packet,payload);assert.equal(received[0].meta.metadata.idx,11);
+});
+
+test('download receipt promises resolve after their batched durable commit and cancelled writes are skipped',async()=>{
+  const c=context(['flushReceivedDownloadWrites','cacheReceivedDownloadChunk']),timers=[],writes=[],transactions=[];
+  Object.assign(c,{receivedDownloadWrites:[],receivedDownloadWriteTimer:0,encryptBytes:async p=>p,chunkKey:(cid,idx)=>cid+':'+idx,
+    setTimeout:fn=>{timers.push(fn);return timers.length},db:{transaction(){const tx={objectStore:()=>({put:(v,k)=>writes.push(k)})};transactions.push(tx);return tx}}});
+  const session={cid:'file',state:'downloading',generation:0},cancelled={cid:'cancelled',state:'downloading',generation:0};
+  const results=[];
+  const a=c.cacheReceivedDownloadChunk(session,0,new Uint8Array(1)).then(ok=>results.push(ok));
+  const b=c.cacheReceivedDownloadChunk(session,1,new Uint8Array(1)).then(ok=>results.push(ok));
+  const d=c.cacheReceivedDownloadChunk(cancelled,0,new Uint8Array(1)).then(ok=>results.push(ok));
+  await new Promise(r=>setImmediate(r));cancelled.state='cancelled';cancelled.generation++;
+  assert.equal(timers.length,1);timers.shift()();await new Promise(r=>setImmediate(r));
+  assert.deepEqual(writes,['file:0','file:1']);assert.deepEqual(results,[false],'cancelled data is skipped while valid receipts await storage');
+  transactions[0].oncomplete();await Promise.all([a,b,d]);assert.deepEqual(results,[false,true,true]);
 });

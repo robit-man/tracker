@@ -65,23 +65,29 @@ delivered a verified packet from that provider, then try the other carriers.
 
 ## Transport parity and pacing
 
-Room transfer scheduling now permits a bounded window of concurrent download
-chunks on each relay. Download reservations grow with independent carrier
-count and verified throughput, subject to a memory-derived global limit.
-Different chunks prefer carriers with available dispatch capacity, and a
-congested primary can yield work to an alternate. Ordinary downloads retry
-brief source-side admission failures locally, and only the initial bootstrap
-may send two redundant copies. The receiver's chunk verification
-and signed V4 authentication decide whether bytes are accepted.
+Downloads use the same acknowledged chunk approach as the TTY upload lanes.
+Each source has an independent queue of requested indices. A pending send on
+one carrier cannot hold up later work on another carrier. Receiver windows
+grow from actual path capacity and verified delivery rates within a bounded
+memory budget. A failed reservation returns the missing index to the scheduler.
+Receipts are sent after the encrypted chunk cache transaction commits, and
+duplicate requests for acknowledged indices are retired. Final verification
+still uses the original signed manifest and SHA-256 chain, including files
+created by older Tracker versions.
 
-The NATS-signaled WebRTC channel advertises binary framing after opening.
-Peers that recognize it send the encrypted chunk and its metadata as binary,
-while existing peers retain the JSON/Base64 format. The sender waits on the
-WebRTC buffered-amount drain event and caps its message size to the negotiated
-SCTP limit. NATS subscriptions flush before presence publication, and relay
-fragmentation checks the server's actual `max_payload`. MQTT waits for SUBACK;
-Nostr bulk batches wait for publication acknowledgements. Failed endpoints
-cool down and explicit rate-limit responses receive a longer cooldown.
+NATS, MQTT and Nostr connect independently at room startup, with WebRTC,
+NKN, libp2p and configured signaling gateways promoted as demand warrants.
+The NATS and MQTT SDKs use the same pinned versions as TTY. NATS subscriptions
+flush before announcements, permission failures remove the path from available
+byte routes, and transient disconnects reconnect independently. Both native
+brokers carry compact authenticated binary records for upgraded download
+peers. MQTT has per-actor inboxes and bounded fragments that can arrive out of
+order, avoiding nested Base64 encoding and whole-room binary broadcasts.
+Legacy peers retain the earlier wire format. MQTT waits for PUBACK, Nostr
+limits its acknowledged publication batches, and WebRTC respects the
+negotiated SCTP size and buffered-amount drain signal. [NATS protocol](https://docs.nats.io/reference/protocols/client),
+[MQTT 3.1.1 specification](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html),
+[WebRTC data channels](https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Using_data_channels).
 
 | Additional room path | Implementation and reference |
 | --- | --- |
@@ -95,9 +101,7 @@ cool down and explicit rate-limit responses receive a longer cooldown.
 
 ### Provisioned endpoints
 
-The existing default room networks continue to operate. Additional endpoints
-are opt-in because different projects and gateways have their own permissions,
-capacity and operating quotas. Open **Settings & identity → Room behavior &
+The default NATS, MQTT and Nostr brokers and built-in peer transports are available automatically. Additional provisioned endpoints use the same transport configuration format as TTY. Native NATS, MQTT and Nostr routes supplement the defaults, and native NATS, MQTT, Nostr and torrent provider lists can be imported. NATS servers must share the room subjects or cluster when configured as alternatives. Additional gateways and projects require their own permissions, capacity and operating quotas. Open **Settings & identity → Room behavior &
 network details → Additional transport endpoints**, save a configuration and
 reopen Tracker. An operator can also set the `tracker-transport-config` JSON
 script in a hosted copy of the page. Example configuration, replacing the
@@ -115,6 +119,9 @@ example hosts with actual provisioned endpoints:
     {"type":"supabase","url":"https://project.supabase.co","key":"public-client-key"}
   ],
   "routes": [
+    {"type":"nats","url":"wss://nats.example.net"},
+    {"type":"mqtt","url":"wss://mqtt.example.net/mqtt"},
+    {"type":"nostr","url":"wss://nostr.example.net"},
     {"type":"stomp","url":"wss://broker.example.net/stomp"},
     {"type":"centrifugo","url":"wss://broadcast.example.net/connection/websocket"},
     {"type":"https","url":"https://relay.example.net"},
@@ -148,6 +155,15 @@ for the related MQTT, Nostr, NKN, ICE/TURN, Waku, Zenoh, Matrix and libp2p
 protocol documentation and operating constraints.
 
 ### Qualification
+
+In a controlled Chromium test with actual NATS, MQTT and native WebRTC,
+Tracker transferred a 501,776,975-byte (958-chunk) fixture and verified its
+complete SHA-256 root in approximately 21 seconds, including a second cache
+verification. Both brokers delivered verified data before MQTT was
+interrupted, and verified NATS bytes continued within 32 ms. A separate
+64 MiB transfer continued through a NATS interruption. Both tests observed
+zero HTTP 429 responses. The source-side queue regression also verifies that a
+blocked chunk cannot delay independent later requests.
 
 A controlled Chromium test transferred and hash-verified a 1 MiB file over
 actual HTTPS, SSE, WebSocket, ActiveMQ STOMP and Centrifugo services. The revised
