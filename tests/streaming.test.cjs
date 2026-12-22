@@ -474,9 +474,9 @@ test('a late NATS data channel cannot overwrite the current peer record', () => 
 });
 
 test('an offer superseded while awaiting SDP cannot publish or close the replacement', async () => {
-  const c=context(['closeNatsPeer','makeNatsOffer']);let resolveOffer,localDescriptions=0,signals=0;
+  const c=context(['closeNatsPeer','prepareNatsIce','makeNatsOffer']);let resolveOffer,localDescriptions=0,signals=0;
   const pc={createDataChannel:()=>({}),createOffer:()=>new Promise(r=>{resolveOffer=r}),setLocalDescription(){localDescriptions++},close(){}};
-  Object.assign(c,{actor:'seed',privacyRtcAvailable:()=>true,crypto:{randomUUID:()=> 'old'},RTCPeerConnection:function(){return pc},rtcConfig:()=>({}),attachNatsChannel(){},natsState:{sessions:new Map()},wrappers:new Map(),updateMeshState(){},untrack(){},waitIce:async()=>{},natsSignal:async()=>{signals++}});
+  Object.assign(c,{actor:'seed',privacyRtcAvailable:()=>true,crypto:{randomUUID:()=> 'old'},RTCPeerConnection:function(){return pc},rtcConfig:()=>({}),attachNatsChannel(){},natsState:{sessions:new Map()},relayActors:new Map(),setTimeout:()=>1,clearTimeout(){},wrappers:new Map(),updateMeshState(){},untrack(){},waitIce:async()=>{},natsSignal:async()=>{signals++}});
   const pending=c.makeNatsOffer('viewer'),old=c.natsState.sessions.get('viewer');
   c.closeNatsPeer('viewer',old);const live={session:'new',closed:false};c.natsState.sessions.set('viewer',live);
   resolveOffer({type:'offer',sdp:'obsolete'});await pending;
@@ -975,4 +975,19 @@ test('download receipt promises resolve after their batched durable commit and c
   assert.equal(timers.length,1);timers.shift()();await new Promise(r=>setImmediate(r));
   assert.deepEqual(writes,['file:0','file:1']);assert.deepEqual(results,[false],'cancelled data is skipped while valid receipts await storage');
   transactions[0].oncomplete();await Promise.all([a,b,d]);assert.deepEqual(results,[false,true,true]);
+});
+
+test('authenticated early ICE candidates wait for the corresponding remote description',async()=>{
+  const c=context(['prepareNatsIce','receiveNatsIce','applyNatsIce']),received=[],sent=[];
+  Object.assign(c,{Date,natsState:{sessions:new Map()},privacyCandidateIsRelay:()=>true,
+    setTimeout:()=>1,closeNatsPeer(){},natsSignal:async(...args)=>sent.push(args)});
+  const candidate={candidate:'candidate:1 1 udp 100 127.0.0.1 1234 typ host',sdpMid:'0'};
+  await c.receiveNatsIce({from:'peer',session:'session',payload:{candidate}});
+  const pc={remoteDescription:null,addIceCandidate:async value=>received.push(value)},x={remote:'peer',session:'session',pc,closed:false};
+  c.natsState.sessions.set('peer',x);c.prepareNatsIce(x,true);
+  await c.receiveNatsIce({from:'peer',session:'session',payload:{candidate:{...candidate,candidate:candidate.candidate+' generation 0'}}});
+  assert.equal(received.length,0);pc.remoteDescription={sdp:'remote'};
+  await c.applyNatsIce(x);assert.equal(received.length,2);
+  await c.receiveNatsIce({from:'peer',session:'session',payload:{candidate}});assert.equal(received.length,3);
+  pc.onicecandidate({candidate:{toJSON:()=>candidate}});pc.onicecandidate({candidate:null});await x.iceSending;assert.equal(sent[0][1],'ice');assert.equal(sent[1][2].candidate,null);
 });

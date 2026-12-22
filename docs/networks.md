@@ -76,7 +76,7 @@ still uses the original signed manifest and SHA-256 chain, including files
 created by older Tracker versions.
 
 NATS, MQTT and Nostr connect independently at room startup, with WebRTC,
-NKN, libp2p and configured signaling gateways promoted as demand warrants.
+NKN, libp2p and configured signaling gateways promoted as demand warrants. Torrent discovery and bounded NATS-signaled peer negotiations warm up before a download, with capability-negotiated Trickle ICE for upgraded peers. Older peers continue exchanging gathered SDP. [RFC 8838](https://www.rfc-editor.org/rfc/rfc8838.html).
 The NATS and MQTT SDKs use the same pinned versions as TTY. NATS subscriptions
 flush before announcements, permission failures remove the path from available
 byte routes, and transient disconnects reconnect independently. Both native
