@@ -991,3 +991,41 @@ test('authenticated early ICE candidates wait for the corresponding remote descr
   await c.receiveNatsIce({from:'peer',session:'session',payload:{candidate}});assert.equal(received.length,3);
   pc.onicecandidate({candidate:{toJSON:()=>candidate}});pc.onicecandidate({candidate:null});await x.iceSending;assert.equal(sent[0][1],'ice');assert.equal(sent[1][2].candidate,null);
 });
+
+test('a large download swarm rotates through all seeders without evicting live shard reservations',async()=>{
+  const c=context(['schedulerTickBody','chunkReservationTimeout','nextUrgentChunkFor','nextPrefetchChunkFor','nextChunkFor','bitHas','bitSet']);
+  const advertised=Array.from({length:12},(_,i)=>'seed-'+i),requests=[];
+  Object.assign(c,{MP4_RAM_QUEUE_BUDGET_BYTES:4*3*c.CHUNK_SIZE,advertisedRemoteSeeders:()=>[...advertised],peerSeeds:new Map(),
+    safeFocusActive:()=>false,nextDecoderRefillChunkFor:()=>null,providerRecentBps:()=>0,providerBackedOff:()=>false,providerFlowFresh:()=>false,
+    promoteRelayActor:async()=>false,streamPeerWindow:()=>4,streamPathHintsFor:()=>[],localRelayPlanes:()=>['nats','mqtt'],
+    TRANSFER_FAILOVER_NO_BYTE_MS:10000,scheduleSession(){},previewDebugEvent(){},profileFor:()=>null,
+    msg:(type,body)=>({type,...body}),sendDownloadControl:async(peer,request)=>{requests.push({peer,indexes:[...request.indexes]});return true}});
+  const s={mode:'download',state:'downloading',cid:'file',sid:'session',chunkSize:c.CHUNK_SIZE,total:48,receivedCount:0,receivedBits:new Uint8Array(6),
+    started:1000,holders:new Set(),inflight:new Map(),inflightByPeer:new Map(),retry:[],cursor:0};
+  await c.schedulerTickBody(s);
+  assert.equal(s.inflight.size,4);const initial=[...s.inflight];
+  await c.schedulerTickBody(s);assert.deepEqual([...s.inflight],initial,'a full live receive window must not churn');
+  advertised.push('late-seeder');
+  for(let i=0;i<9;i++){
+    const [index,lease]=s.inflight.entries().next().value;
+    c.bitSet(s.receivedBits,index);s.receivedCount++;s.inflight.delete(index);s.inflightByPeer.set(lease.actor,0);
+    const retained=[...s.inflight];await c.schedulerTickBody(s);
+    for(const [idx,previous] of retained)assert.equal(s.inflight.get(idx),previous);
+    assert.equal(s.inflight.size,4);
+  }
+  assert.equal(new Set(requests.map(r=>r.peer)).size,13,'every seeder receives a turn despite only four available slots');
+  assert.equal(new Set(requests.flatMap(r=>r.indexes)).size,13,'each request owns a unique shard');
+  const [lostIndex,lostLease]=s.inflight.entries().next().value;advertised.splice(advertised.indexOf(lostLease.actor),1);
+  await c.schedulerTickBody(s);assert.ok(s.inflight.has(lostIndex));assert.notEqual(s.inflight.get(lostIndex).actor,lostLease.actor,'withdrawn source is replaced immediately');
+});
+
+test('download request and receipt addressing supports native inboxes and legacy room relays',async()=>{
+  const c=context(['publishDownloadControlOnPlane']);const calls=[];
+  Object.assign(c,{relayActors:new Map([['modern',{downloadInbox:true}]]),relayFrames:async()=>['encrypted'],
+    publishNatsRelayRaw:async(raw,remote)=>{calls.push(['nats',remote,raw]);return true},
+    publishMqttRelayRaw:async(raw,remote)=>{calls.push(['mqtt',remote,raw]);return true},
+    publishRelayPacketOnPlane:async(packet,remote,plane)=>{calls.push(['room',plane,remote,packet]);return true}});
+  await c.publishDownloadControlOnPlane('packet','modern','nats');await c.publishDownloadControlOnPlane('packet','modern','mqtt');
+  await c.publishDownloadControlOnPlane('packet','legacy','nats');await c.publishDownloadControlOnPlane('packet','modern','nostr');
+  assert.deepEqual(calls,[['nats','modern','encrypted'],['mqtt','modern','encrypted'],['room','nats','legacy','packet'],['room','nostr','modern','packet']]);
+});
