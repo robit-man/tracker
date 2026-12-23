@@ -21,7 +21,7 @@ async function peer(role){
    const pc=new target(...args);window.__privacyAudit.pcs.push(pc);
    const create=pc.createDataChannel.bind(pc);pc.createDataChannel=(...args)=>{
     const dc=create(...args),send=dc.send.bind(dc);dc.send=data=>{
-     if(localStorage.getItem('private-tracker-deep-privacy-v1')==='1'&&pc.getConfiguration().iceTransportPolicy!=='relay')window.__privacyAudit.violations.push('non-relay data send while private');return send(data)
+     if(localStorage.getItem('private-tracker-deep-privacy-v1')==='1')window.__privacyAudit.violations.push('peer data send while private');return send(data)
     };return dc
    };return pc
   }});
@@ -36,8 +36,8 @@ try{
  assert.equal(await source.locator('#privacyBtn').getAttribute('aria-pressed'),'false');await source.locator('#privacyBtn').click();
  assert.equal(await source.locator('#privacyBtn').getAttribute('aria-pressed'),'true');assert.ok(await source.locator('#privacyBtn').evaluate(b=>b.classList.contains('privacyOn')));
  await source.reload({waitUntil:'domcontentloaded'});await source.waitForFunction(()=>document.querySelector('#privacyBtn').getAttribute('aria-pressed')==='true');
- const config=await source.evaluate(()=>{const pc=new RTCPeerConnection({iceTransportPolicy:'all',iceServers:[{urls:'stun:stun.example.org'}]}),c=pc.getConfiguration();pc.close();return c});
- assert.equal(config.iceTransportPolicy,'relay');assert.equal(config.iceServers.length,0);check('physical toggle and reload persist privacy; constructor blocks STUN and direct ICE');
+ const blocked=await source.evaluate(()=>{try{new RTCPeerConnection({iceTransportPolicy:'all',iceServers:[{urls:'turn:forbidden.example'}]});return false}catch(error){return error.name==='NotAllowedError'}});
+ assert.equal(blocked,true);check('physical toggle and reload persist privacy; constructor blocks all peer ICE');
  await source.locator('#privacyBtn').click();assert.equal(await source.locator('#privacyBtn').getAttribute('aria-pressed'),'false');
  await source.locator('#fileInput').setInputFiles(fixture);const sourceRow=source.locator('.row[data-cid]').filter({hasText:path.basename(fixture)});
  await sourceRow.locator('[data-seed][aria-pressed="true"]').waitFor({timeout:180000});result.cid=await sourceRow.getAttribute('data-cid');

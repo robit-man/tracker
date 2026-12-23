@@ -16,6 +16,7 @@ const {build}=sdkRequire('esbuild');
 const {connect:tcpConnect}=await import('node:net');
 const natsPort=Number(process.env.TRACKER_NATS_PORT),mqttPort=Number(process.env.TRACKER_MQTT_PORT);
 assert(natsPort&&mqttPort,'Provide local WebSocket listeners for NATS and MQTT.');
+const privacyShards=process.env.TRACKER_PRIVACY_SHARDS==='1';
 const size=Number(process.env.TRACKER_BULK_BYTES)||64*1024*1024,chunkSize=512*1024,total=Math.ceil(size/chunkSize);
 const dir=await mkdtemp(join(tmpdir(),'tracker-native-bulk-'));
 execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-subj','/CN=127.0.0.1','-days','1','-keyout',join(dir,'key.pem'),'-out',join(dir,'cert.pem')],{stdio:'ignore'});
@@ -67,8 +68,9 @@ const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTAB
 let rateLimits=0,timer,cid;const pages=[];
 try{
   const room=randomBytes(24).toString('hex');
-  for(let i=0;i<2;i++){
+  for(let i=0;i<(privacyShards?3:2);i++){
     const context=await browser.newContext({ignoreHTTPSErrors:true});
+    if(privacyShards)await context.addInitScript(()=>{localStorage.setItem('private-tracker-deep-privacy-v1','1');window.privacyRtcCount=0;const Native=window.RTCPeerConnection;window.RTCPeerConnection=new Proxy(Native,{construct(target,args){window.privacyRtcCount++;return Reflect.construct(target,args)}})});
     await context.route(site,r=>r.fulfill({contentType:'text/html',body:instrumented}));
     await context.route(site+'nats.js',r=>r.fulfill({contentType:'text/javascript',body:natsSdk}));
     await context.route(site+'mqtt.js',r=>r.fulfill({contentType:'text/javascript',body:mqttSdk}));
@@ -76,13 +78,16 @@ try{
     page.on('pageerror',e=>console.error('Browser error',e.message.slice(0,200)));
     await page.goto(site+'#'+room);await page.waitForFunction(()=>__bulk.ready&&__bulk.planes.includes('mqtt')&&__bulk.planes.includes('nats'),{},{timeout:30000})
   }
-  const [source,dest]=pages;
+  const [source,dest,second]=pages;
+  if(privacyShards){for(const page of pages){assert.equal(await page.locator('#privacyBtn').getAttribute('aria-pressed'),'true');assert.equal(await page.evaluate(()=>{try{new RTCPeerConnection({iceServers:[{urls:'turn:unreachable.example'}]});return false}catch(e){return e.name==='NotAllowedError'}}),true);assert.equal(await page.evaluate(()=>window.privacyRtcCount),0)}console.log('PASS all pages refuse even TURN peer connections in privacy mode')}
   await source.locator('#fileInput').setInputFiles(file);
   const row=source.locator('.row[data-cid]').first();await row.waitFor({timeout:60000});cid=await row.getAttribute('data-cid');
-  await dest.locator('.row[data-cid="'+cid+'"]').waitFor({timeout:30000});
+  const destRow=dest.locator('.row[data-cid="'+cid+'"]');await destRow.waitFor({timeout:30000});
+  if(privacyShards){await second.locator('#fileInput').setInputFiles(file);await second.locator('.row[data-cid="'+cid+'"] [data-seed][aria-pressed="true"]').first().waitFor({timeout:60000});await dest.waitForFunction(()=>Object.values(PrivateTrackerMesh.relayActors()).length>=2,{},{timeout:30000});await destRow.first().click();await dest.locator('#tabShards').click()}
   if(process.env.TRACKER_DEBUG)timer=setInterval(async()=>{try{console.log('Progress',JSON.stringify({source:await source.evaluate(()=>__bulk.source()),dest:await dest.evaluate(cid=>__bulk.status(cid),cid),peers:await dest.evaluate(()=>Object.values(PrivateTrackerMesh.relayActors()).map(x=>({planes:Object.keys(x.planes)})))}))}catch(_){}},3000);
   const start=performance.now();await dest.evaluate(cid=>{void __bulk.download(cid)},cid);
   await dest.waitForFunction(cid=>{const s=__bulk.status(cid);return s?.paths.some(p=>p.path==='relay:nats'&&p.bytes>0)&&s.paths.some(p=>p.path==='relay:mqtt'&&p.bytes>0)&&s.bytes>=4*1024*1024},cid,{timeout:60000});
+  if(privacyShards){await dest.waitForFunction(()=>/\b(?:B|KB|MB|GB)\/s/.test(document.querySelector('#resourceTransferRate')?.textContent));assert.match(await dest.locator('#resourceTransferRate').textContent(),/\b(?:B|KB|MB|GB)\/s/);assert.ok(await dest.locator('#resourceTransferEta').textContent())}
   const before=await dest.evaluate(cid=>__bulk.status(cid),cid),cutPlane=process.env.TRACKER_STALL_PLANE||'mqtt',survivor=cutPlane==='nats'?'mqtt':'nats',prior=before.paths.find(p=>p.path==='relay:'+survivor).bytes;
   assert(before.bytes<size,'Both routes must be active before fault injection.');
   const cut=performance.now();(cutPlane==='nats'?nats:mqtt).stall();
@@ -91,7 +96,8 @@ try{
   await dest.waitForFunction(cid=>['complete','error'].includes(__bulk.status(cid)?.state),cid,{timeout:180000});
   const status=await dest.evaluate(cid=>__bulk.status(cid),cid);assert.equal(status.state,'complete',JSON.stringify(status));assert.equal(status.bytes,size);
   assert.equal(await dest.evaluate(cid=>__bulk.root(cid),cid),expected.toString('hex'));
+  if(privacyShards){const tiles=await dest.locator('#resourceShards .chunk-grid span').evaluateAll(nodes=>nodes.map(n=>n.title));assert(tiles.length>0&&tiles.every(t=>/received/.test(t)));const contributors=new Set(tiles.flatMap(title=>[...title.matchAll(/\(([a-f0-9]{8})\) · \d+ shard/g)].map(m=>m[1])));assert(contributors.size>=2,'At least two contributing peers must appear in shard tooltips: '+[...contributors]);assert.equal(await dest.locator('#resourceTransferEta').textContent(),'0s');await dest.locator('#tabActivity').click();assert.equal(await dest.locator('#resourceTransferEta').isVisible(),true);for(const page of pages)assert.equal(await page.evaluate(()=>window.privacyRtcCount),0);console.log('PASS verified shard tooltips identify both seeders and Shards/Activity show rate and ETA')}
   const measured=await source.evaluate(()=>__bulk.source()),elapsed=Math.round(performance.now()-start);
-  assert(measured.published.mqtt?.compact>0,'MQTT transmitted compact binary records');assert(measured.published.nats?.compact>0,'NATS transmitted compact binary records');assert.equal(rateLimits,0);
+  if(!privacyShards){assert(measured.published.mqtt?.compact>0,'MQTT transmitted compact binary records');assert(measured.published.nats?.compact>0,'NATS transmitted compact binary records')}assert.equal(rateLimits,0);
   console.log(JSON.stringify({bytes:size,chunks:total,elapsedMs:elapsed,cutPlane,recoveryMs:recovery,paths:status.paths,published:measured.published,rateLimits},null,2));
 }catch(e){console.error('Transfer state',JSON.stringify(await Promise.all(pages.map(page=>page.evaluate(cid=>({status:__bulk.status(cid),source:__bulk.source(),planes:__bulk.planes,peers:Object.values(PrivateTrackerMesh.relayActors()).map(x=>Object.keys(x.planes))}),cid).catch(()=>null)))));throw e}finally{clearInterval(timer);await browser.close();for(const close of servers)close();await rm(dir,{recursive:true,force:true})}

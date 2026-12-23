@@ -26,10 +26,7 @@ libp2p control streams reuse the room’s signed envelopes. File/live binary fra
 reuse the established authenticated binary sessions and scheduler. Frames are
 length bounded, parsed across arbitrary stream boundaries and serialized with
 backpressure. Byte-limited circuit connections are excluded from bulk route
-selection; normal peers may upgrade to WebRTC. Privacy mode removes RTC
-transports and accepts only relay circuit control streams. Toggling privacy
-restarts the libp2p node under the new policy and preserves file sources and
-existing media state.
+selection; normal peers may upgrade to WebRTC. Privacy mode stops libp2p, NKN and WebRTC, including TURN connections, and keeps encrypted native broker routes. Existing room sources, download and media state are retained. Public global-storage discovery is paused to avoid exposing a persistent provider identifier. Room-local signing identities continue to authorize and verify content. Small encrypted control records are padded to 1 KiB boundaries; participants can still identify authored records and relay operators can observe network metadata.
 
 Dependencies are version pinned and imported from public CDNs, as with the
 existing single-file transport adapters. Public relay or CDN outages can leave

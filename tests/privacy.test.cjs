@@ -36,29 +36,38 @@ test('privacy closes legacy media connections without ending the capture or chun
  c.localLive={peers:new Map([['modern',chunked],['old',legacy]])};c.activeLiveViewer={pc:{close:()=>closed++}};
  c.setPrivacyMode(true);assert.equal(closed,2);assert.equal(legacy.pc,null);assert.equal(c.activeLiveViewer.pc,null);assert.equal(chunked.relay.encoder,'same');assert.ok(events.some(x=>x[0]==='legacy-relay'&&x[1]==='old'));
 });
-test('privacy permits relay-configured NATS and libp2p wrappers, independent of stored TURN credentials',()=>{
+test('privacy blocks every peer transport, including TURN and relay circuits',()=>{
  const {c}=harness();c.privacyMode=true;c.storedTurnIce=()=>[{urls:'turn:configured'}];
- assert.equal(c.privacyWrapperAllowed({strategy:'nats',privacyRelay:false}),false);assert.equal(c.privacyWrapperAllowed({strategy:'nats',privacyRelay:true}),true);
- assert.equal(c.privacyWrapperAllowed({strategy:'libp2p',privacyRelay:true}),true);assert.equal(c.privacyWrapperAllowed({strategy:'libp2p',privacyRelay:false}),false);
- for(const strategy of ['torrent','nkn','mqtt','nostr'])assert.equal(c.privacyWrapperAllowed({strategy,privacyRelay:true}),false);
- assert.equal(c.privacyPcAllowed({getConfiguration:()=>({iceTransportPolicy:'all'})}),false);assert.equal(c.privacyPcAllowed({getConfiguration:()=>({iceTransportPolicy:'relay'})}),true);
+ for(const strategy of ['nats','libp2p','torrent','nkn','mqtt','nostr'])for(const privacyRelay of [true,false])assert.equal(c.privacyWrapperAllowed({strategy,privacyRelay}),false);
+ assert.equal(c.privacyPcAllowed({getConfiguration:()=>({iceTransportPolicy:'relay'})}),false);
  c.privacyMode=false;assert.equal(c.privacyWrapperAllowed({strategy:'torrent'}),true);
 });
-test('private RTC uses no STUN and only the configured TURN server; SDP and ICE filters remove host addresses',()=>{
+test('privacy prevents RTC even with configured TURN; SDP filters remain defensive',()=>{
  const {c}=harness(['rtcConfig']);c.DEFAULT_STUN_URL='stun:ordinary';c.privacyMode=true;
  assert.equal(c.privacyRtcAvailable(),false);assert.equal(c.rtcConfig().iceTransportPolicy,'relay');assert.equal(c.rtcConfig().iceServers.length,0);
- c.storedTurnIce=()=>[{urls:'turn:configured',username:'user',credential:'secret'}];assert.equal(c.privacyRtcAvailable(),true);assert.equal(c.rtcConfig().iceServers.length,1);assert.equal(c.rtcConfig().iceServers[0].urls,'turn:configured');
+ c.storedTurnIce=()=>[{urls:'turn:configured',username:'user',credential:'secret'}];assert.equal(c.privacyRtcAvailable(),false);assert.equal(c.rtcConfig().iceServers.length,0);
  const sdp='v=0\r\na=candidate:1 1 udp 10 192.168.1.1 123 typ host\r\na=candidate:2 1 udp 10 203.0.113.1 123 typ srflx\r\na=candidate:3 1 udp 10 198.51.100.1 123 typ relay\r\n';
- const clean=c.privacySanitizeSdp(sdp);assert.doesNotMatch(clean,/typ host|typ srflx/);assert.match(clean,/typ relay/);assert.equal(c.privacyCandidateIsRelay({type:'host'}),false);assert.equal(c.privacyCandidateIsRelay({type:'relay'}),true);
+ const clean=c.privacySanitizeSdp(sdp);assert.doesNotMatch(clean,/typ host|typ srflx/);assert.match(clean,/typ relay/);
 });
-test('the global RTC cap tracks idle connections and prevents configuration changes from restoring direct ICE',()=>{
+test('the global RTC cap closes idle and established connections and prevents new ones in privacy mode',()=>{
  const {c}=harness(['rtcConfig']);
  class Native{constructor(config){this.config=config;this.connectionState='new';this.sent=0}getConfiguration(){return this.config}setConfiguration(config){this.config=config}close(){this.connectionState='closed'}createDataChannel(){return{send:()=>this.sent++}}addEventListener(){}}
- Object.assign(c,{window:{RTCPeerConnection:Native},DEFAULT_STUN_URL:'stun:ordinary',console:{info(){},warn(){}}});vm.runInContext(source('installRtcHardCap'),c);
+ Object.assign(c,{window:{RTCPeerConnection:Native},DEFAULT_STUN_URL:'stun:ordinary',DOMException,console:{info(){},warn(){}}});vm.runInContext(source('installRtcHardCap'),c);
  const idle=new c.window.RTCPeerConnection({iceServers:[]}),connected=new c.window.RTCPeerConnection({iceServers:[]}),dc=connected.createDataChannel();connected.connectionState='connected';dc.send('ordinary');assert.equal(connected.sent,1);
- assert.equal(c.privacyRtcConnections.has(idle),true);c.setPrivacyMode(true);dc.send('late library leave or queued payload');assert.equal(connected.sent,1);assert.equal(connected.connectionState,'closed');assert.equal(idle.connectionState,'new');assert.equal(idle.getConfiguration().iceTransportPolicy,'relay');assert.equal(idle.getConfiguration().iceServers.length,0);idle.close();assert.equal(c.privacyRtcConnections.size,0);
- const relay=new c.window.RTCPeerConnection({iceServers:[{urls:'turn:configured'}]});relay.setConfiguration({iceTransportPolicy:'all',iceServers:[{urls:'stun:forbidden'},{urls:'turn:configured'}]});
- assert.equal(relay.getConfiguration().iceTransportPolicy,'relay');assert.deepEqual(Array.from(relay.getConfiguration().iceServers,x=>x.urls),['turn:configured']);relay.close();assert.equal(c.privacyRtcConnections.size,0);
+ c.setPrivacyMode(true);dc.send('queued payload');assert.equal(connected.sent,1);assert.equal(connected.connectionState,'closed');assert.equal(idle.connectionState,'closed');assert.equal(c.privacyRtcConnections.size,0);
+ assert.throws(()=>new c.window.RTCPeerConnection({iceServers:[{urls:'turn:configured'}]}),/broker relays only/);
+ c.setPrivacyMode(false);const restored=new c.window.RTCPeerConnection({iceServers:[]});restored.close();assert.equal(c.privacyRtcConnections.size,0);
+});
+test('private control records pad encrypted lengths without changing signed JSON',()=>{
+ const {c}=harness(['privacyControlBytes']);const data=Buffer.from(JSON.stringify({type:'hello',actor:'room-actor'}));
+ c.privacyMode=true;const padded=Buffer.from(c.privacyControlBytes(data));assert.equal(padded.length,1024);assert.deepEqual(JSON.parse(padded.toString()),JSON.parse(data.toString()));
+ c.privacyMode=false;assert.equal(c.privacyControlBytes(data),data);
+});
+test('privacy suspends public global discovery and restores it without rotating identity',()=>{
+ const {c,events}=harness();const identity={publicRaw:'same'};c.globalMesh={identity,offers:new Map([['old',{}]])};
+ Object.assign(c,{stopGlobalStorageRuntime:()=>events.push(['stop-global']),resumeGlobalStorageRuntime:()=>events.push(['resume-global']),renderGlobalStorage:()=>{}});
+ c.setPrivacyMode(true);assert.equal(c.globalMesh.offers.size,0);assert.deepEqual(c.globalMesh.identity,identity);assert.ok(events.some(x=>x[0]==='stop-global'));
+ c.setPrivacyMode(false);assert.ok(events.some(x=>x[0]==='resume-global'));
 });
 test('cached control ingress cannot bypass the privacy policy, while encrypted broker delivery remains usable',async()=>{
  const {c}=harness(['firstSuccessfulSend','sendPacketVia','sendActorIngress']);c.wakuPlane={ready:false};let direct=0,relayed=0;
