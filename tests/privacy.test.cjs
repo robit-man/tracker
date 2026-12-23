@@ -69,6 +69,10 @@ test('privacy suspends public global discovery and restores it without rotating 
  c.setPrivacyMode(true);assert.equal(c.globalMesh.offers.size,0);assert.deepEqual(c.globalMesh.identity,identity);assert.ok(events.some(x=>x[0]==='stop-global'));
  c.setPrivacyMode(false);assert.ok(events.some(x=>x[0]==='resume-global'));
 });
+test('privacy does not fetch TURN credentials from an external endpoint',async()=>{
+ const {c}=harness(['refreshTurnIce']);let requests=0;c.privacyMode=true;c.window={PRIVATE_TRACKER_TURN_CREDENTIAL_URL:'https://turn.example/credentials'};c.fetch=async()=>{requests++};
+ assert.equal((await c.refreshTurnIce()).length,0);assert.equal(requests,0);
+});
 test('cached control ingress cannot bypass the privacy policy, while encrypted broker delivery remains usable',async()=>{
  const {c}=harness(['firstSuccessfulSend','sendPacketVia','sendActorIngress']);c.wakuPlane={ready:false};let direct=0,relayed=0;
  c.privacyMode=true;const w={strategy:'torrent',key:'stale',peers:new Set(['p']),ctl:{send:async()=>{direct++;return true}}};
